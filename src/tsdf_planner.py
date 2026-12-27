@@ -6,9 +6,8 @@ import matplotlib.pyplot as plt
 from skimage import measure
 from sklearn.cluster import DBSCAN, KMeans
 from scipy import stats
-import torch
 import habitat_sim
-from typing import List, Tuple, Optional, Dict, Union
+from typing import List, Tuple, Dict, Union
 from dataclasses import dataclass, field
 import supervision as sv
 from matplotlib.patches import Wedge
@@ -24,10 +23,13 @@ from src.hypothesis_graph import (
     HypothesisGraph,
     HypothesisNode,
     NodeType,
-    NodeStatus,
+    CognitiveDependency,
+    SemanticDistribution,
     create_hypothesis_node_from_frontier,
 )
-from src.hypothesis_node_predictor import HypothesisNodePredictor, compute_semantic_potential_score
+from src.hypothesis_node_predictor import (
+    ROOM_OBJECTS, HypothesisNodePredictor, compute_semantic_potential_score,
+)
 
 
 @dataclass
@@ -46,12 +48,10 @@ class Frontier:
     target_detected: bool = (
         False  # whether the target object is detected in the snapshot, only used when generating data
     )
-    feature: torch.Tensor = (
-        None  # the image feature of the snapshot, not used when generating data
-    )
-    # Phase I: Hypothesis Graph Refinement - Hypothesis Node semantic distribution
-    semantic_dist: object = None  # SemanticDistribution object from hypothesis_graph.py
-    hypothesis_node_id: str = None  # Corresponding hypothesis node ID in the hypothesis graph
+    feature: np.ndarray = None  # RGB view looking toward the frontier
+    semantic_dist: SemanticDistribution = None
+    hypothesis_node_id: str = None
+    distance: float = np.inf
 
     def __eq__(self, other):
         if not isinstance(other, Frontier):
@@ -140,17 +140,7 @@ class TSDFPlanner(TSDFPlannerBase):
         self.unexplored_neighbors = None
         self.occupied_map_camera = None
 
-        # Phase I: Hypothesis Graph Refinement - Initialize modules
-        if hypothesis_graph_cfg is None:
-            hypothesis_graph_cfg = {
-                "semantic_residual_threshold": 0.5,
-                "min_dependency_confidence": 0.6,
-                "enable_cascade_deletion": True,
-                "enable_vlm_hypothesis_prediction": True,
-                "hypothesis_node_top_k_categories": 5,
-                "use_spatial_context": True,
-                "use_visual_cues": True,
-            }
+        hypothesis_graph_cfg = hypothesis_graph_cfg or {}
         self.hypothesis_graph_cfg = hypothesis_graph_cfg
         self.hypothesis_graph = HypothesisGraph(cfg=hypothesis_graph_cfg)
         self.hypothesis_node_predictor = HypothesisNodePredictor(cfg=hypothesis_graph_cfg)
@@ -158,8 +148,9 @@ class TSDFPlanner(TSDFPlannerBase):
             "enable_hypothesis_refinement", True
         )
 
-        # Track observation history for Hypothesis Node prediction
-        self.observation_history = []
+        self.current_observation = None
+        self.visited_cells = {}
+        self.arrival_pose = None
 
     def update_frontier_map(
         self,
@@ -213,11 +204,13 @@ class TSDFPlanner(TSDFPlannerBase):
             # just skip this question
             logging.error(f"Error in update_frontier_map: frontier area size is 0")
             self.frontiers = []
+            self._retire_frontiers()
             return False
         if len(frontier_edge_areas) == 0:
             # this happens rather rarely
             logging.error(f"Error in update_frontier_map: frontier edge area size is 0")
             self.frontiers = []
+            self._retire_frontiers()
             return False
 
         # cluster frontier regions
@@ -458,11 +451,11 @@ class TSDFPlanner(TSDFPlannerBase):
                     frontier_obs, prompt_img_size[0], prompt_img_size[1]
                 )
                 frontier.image = f"{cnt_step}_{i}.png"
-                frontier.feature = processed_rgb
+                frontier.feature = processed_rgb[..., :3]
 
         # Phase I: Hypothesis Graph Refinement - Predict semantic distribution for Hypothesis Nodes
         if self.enable_hypothesis_refinement:
-            self._predict_hypothesis_node_semantics(scene, pts_habitat)
+            self._update_hypotheses(scene, pts_habitat)
 
         return True
 
@@ -577,26 +570,10 @@ class TSDFPlanner(TSDFPlannerBase):
                 self.target_point = target_point
                 return True
         elif type(choice) == Frontier:
-            # find the direction into unexplored
-            ft_direction = self.max_point.orientation
-
-            # find an unoccupied point between the agent and the frontier
-            next_point = np.array(self.max_point.position, dtype=float)
-            try_count = 0
-            while (
-                not self.check_within_bnds(next_point.astype(int))
-                or self.occupied[int(next_point[0]), int(next_point[1])]
-                or not self.island[int(next_point[0]), int(next_point[1])]
-            ):
-                next_point -= ft_direction
-                try_count += 1
-                if try_count > 1000:
-                    logging.error(
-                        f"Error in set_next_navigation_point: cannot find a proper next point"
-                    )
-                    return False
-
-            self.target_point = next_point.astype(int)
+            self.target_point = self._frontier_target(choice)
+            if self.target_point is None:
+                logging.error("No navigable point at frontier %s", choice.frontier_id)
+                return False
             return True
         else:
             logging.error(
@@ -1046,243 +1023,162 @@ class TSDFPlanner(TSDFPlannerBase):
     def free_frontier(self, frontier: Frontier):
         self.frontier_map[self.frontier_map == frontier.frontier_id] = 0
 
-    # ============================================================================
-    # Phase I: Hypothesis Graph Refinement - Hypothesis Node Semantic Prediction
-    # ============================================================================
+    def _frontier_target(self, frontier):
+        """Use the same navigable frontier cell for scoring and movement."""
+        point = frontier.position.astype(float)
+        for _ in range(1000):
+            cell = point.astype(int)
+            if self.check_within_bnds(cell) and self.island[tuple(cell)] and not self.occupied[tuple(cell)]:
+                return cell
+            point -= frontier.orientation
+        return None
 
-    def _predict_hypothesis_node_semantics(self, scene, pts_habitat):
-        """
-        Predict semantic distributions for all frontiers (Hypothesis Nodes).
-        Implements Phase I with Dependency DAG construction (Appendix C).
-        """
-        if len(self.frontiers) == 0:
-            return
+    def record_observation(self, pts, rgb, objects, critic, frontier=None):
+        """Update the visited region before creating hypotheses for the next view."""
+        graph = self.hypothesis_graph
+        position = self.habitat2voxel(pts)[:2]
+        cell = tuple(position)
+        room = self.hypothesis_node_predictor.observed_room(rgb, objects)
+        observation = {"semantic_class": room, "detected_objects": list(objects)}
+        observed_id = self.visited_cells.get(cell)
 
-        # Deduplication: remove stale hypothesis nodes from previous steps
-        active_frontier_ids = {f.frontier_id for f in self.frontiers}
-        stale_node_ids = []
-        for node_id, node in list(self.hypothesis_graph.nodes.items()):
-            if node.node_type == NodeType.HYPOTHESIS and node.associated_object is not None:
-                if hasattr(node.associated_object, "frontier_id"):
-                    if node.associated_object.frontier_id not in active_frontier_ids:
-                        stale_node_ids.append(node_id)
-        for node_id in stale_node_ids:
-            self.hypothesis_graph._remove_node(node_id)
+        confirmed = False
+        if frontier is not None:
+            candidate = graph.nodes[frontier.hypothesis_node_id]
+            report = critic.verify_hypothesis_node_arrival(
+                candidate, dict(observation, rgb_image=rgb), scene_objects={}
+            )
+            logging.info("HGR verification at %s: %s", pts, report)
+            confirmed = not report.is_falsified
+            if confirmed:
+                observed_id = candidate.node_id
+                candidate.associated_object = None
+                candidate.position = position
+            # This geometric frontier has been explored even if the prediction was false.
+            self.free_frontier(frontier)
+            self.frontiers = [f for f in self.frontiers if f is not frontier]
 
-        # Skip frontiers that already have valid hypothesis nodes
-        frontiers_needing_prediction = [
-            f for f in self.frontiers
-            if f.hypothesis_node_id is None or f.hypothesis_node_id not in self.hypothesis_graph.nodes
-        ]
-        if len(frontiers_needing_prediction) == 0:
-            return
+        if observed_id is None:
+            observed_id = graph.add_node(HypothesisNode(
+                node_id=f"observed_{cell[0]}_{cell[1]}",
+                node_type=NodeType.OBSERVED,
+                position=position,
+            ))
+        if not confirmed:
+            node = graph.nodes[observed_id]
+            node.upgrade_to_observed(room, 1.0)
+            node.actual_observation = observation
+            node.feature = critic.encode_image(rgb)
 
-        spatial_context = self._build_spatial_context(scene, pts_habitat)
+        if self.current_observation is not None:
+            graph.add_navigation_edge(self.current_observation, observed_id)
+        self.visited_cells[cell] = observed_id
+        self.current_observation = observed_id
+        logging.info("Observed %s at %s. HGR %s", room, cell, graph.get_statistics())
+
+    def _retire_frontiers(self):
+        active = {f.hypothesis_node_id for f in self.frontiers}
+        if isinstance(self.max_point, Frontier):
+            active.add(self.max_point.hypothesis_node_id)
+        graph = self.hypothesis_graph
+        # A region leaving the frontier map is not evidence against a live dependent.
+        queue = list(active.intersection(graph.hypothesis_nodes))
+        while queue:
+            for parent in graph.nodes[queue.pop()].parent_ids:
+                if parent not in active:
+                    active.add(parent)
+                    queue.append(parent)
+        for node in graph.get_active_hypothesis_nodes():
+            if (isinstance(node.associated_object, Frontier)
+                    and node.node_id not in active and not node.falsification_reason):
+                graph.cascade_delete(node.node_id, count=False)
+
+    def _local_objects(self, frontier, scene):
+        center = self.voxel2habitat(frontier.position)[[0, 2]]
+        radius = self.hypothesis_graph_cfg.get("context_radius", 3.5)
+        return sorted({
+            obj["class_name"] for obj in scene.objects.values()
+            if np.linalg.norm(obj["bbox"].center[[0, 2]] - center) <= radius
+        })
+
+    def _nearby_predictions(self, frontier):
+        graph = self.hypothesis_graph
+        hints = {}
+        radius = self.hypothesis_graph_cfg.get("context_radius", 3.5)
+        sources = self.frontiers
+        if isinstance(self.max_point, Frontier) and all(f is not self.max_point for f in sources):
+            sources = [*sources, self.max_point]
+        for other in sources:
+            if other.hypothesis_node_id not in graph.hypothesis_nodes:
+                continue
+            if np.linalg.norm(other.position - frontier.position) * self._voxel_size > radius:
+                continue
+            for child in graph.nodes[other.hypothesis_node_id].child_ids:
+                obj = graph.nodes[child].semantic_dist.categories[0]
+                hints[f"{other.frontier_id}:{obj}"] = child
+        return hints
+
+    def _update_hypotheses(self, scene, pts):
+        graph = self.hypothesis_graph
+        self._retire_frontiers()
+        current = graph.nodes[self.current_observation]
+        new = [f for f in self.frontiers if f.hypothesis_node_id not in graph.nodes]
+        contexts = {f.frontier_id: self._local_objects(f, scene) for f in new}
         predictions = self.hypothesis_node_predictor.batch_predict_frontiers(
-            frontiers=frontiers_needing_prediction,
-            spatial_context=spatial_context,
-            observed_history=self.observation_history,
+            new, contexts, current.observed_class,
+            {f.frontier_id: self._nearby_predictions(f) for f in new},
         )
-        for frontier in frontiers_needing_prediction:
-            if frontier.frontier_id in predictions:
-                semantic_dist = predictions[frontier.frontier_id]
-                frontier.semantic_dist = semantic_dist
-                # Rule 1: Find nearest observed parent
-                parent_node_id = self._find_nearest_observed_parent(frontier)
-                hypothesis_node = create_hypothesis_node_from_frontier(
-                    frontier=frontier,
-                    semantic_dist=semantic_dist,
-                    parent_node_id=parent_node_id,
-                )
-                node_id = self.hypothesis_graph.add_node(hypothesis_node)
-                frontier.hypothesis_node_id = node_id
-                # Create dependency edge (Rule 1)
-                if parent_node_id is not None and parent_node_id in self.hypothesis_graph.nodes:
-                    top_cats, top_probs = semantic_dist.get_top_k(1)
-                    confidence = float(top_probs[0]) if len(top_probs) > 0 else 0.5
-                    from src.hypothesis_graph import CognitiveDependency
-                    dep = CognitiveDependency(
-                        parent_id=parent_node_id,
-                        child_id=node_id,
-                        dependency_type="frontier_to_room",
-                        confidence=confidence,
-                        reasoning=f"Frontier {frontier.frontier_id} nearest to observed node {parent_node_id}",
-                    )
-                    try:
-                        self.hypothesis_graph.add_dependency(dep)
-                    except ValueError:
-                        pass
-                    # Rule 2: Room-to-object children
-                    self._create_room_to_object_hypotheses(node_id, semantic_dist)
-                logging.info(
-                    f"[Phase I] Hypothesis Node {node_id} for Frontier {frontier.frontier_id} (parent={parent_node_id})"
-                )
-                top_cats, top_probs = semantic_dist.get_top_k(3)
-                logging.info(
-                    f"  Top-3: {list(zip(top_cats, [f'{p:.2f}' for p in top_probs]))}"
-                )
+        for f in new:
+            f.semantic_dist, used = predictions[f.frontier_id]
+            node = create_hypothesis_node_from_frontier(f, f.semantic_dist)
+            f.hypothesis_node_id = graph.add_node(node)
+            graph.add_dependency(CognitiveDependency(
+                current.node_id, node.node_id, "observed_to_frontier",
+                node.confidence, "Frontier viewed from this region",
+            ))
+            for parent in used:
+                graph.add_dependency(CognitiveDependency(
+                    parent, node.node_id, "object_to_frontier",
+                    graph.nodes[parent].confidence, "Cited in frontier prediction",
+                ))
+            room = f.semantic_dist.get_top_k(1)[0][0]
+            node.expected_observation = {"detected_objects": list(ROOM_OBJECTS[room])}
+            for obj in node.expected_observation["detected_objects"]:
+                child_id = graph.add_node(HypothesisNode(
+                    node_id=f"{node.node_id}_{obj}",
+                    node_type=NodeType.HYPOTHESIS, position=node.position,
+                    semantic_dist=SemanticDistribution([obj], np.ones(1)),
+                    confidence=node.confidence,
+                ))
+                graph.add_dependency(CognitiveDependency(
+                    node.node_id, child_id, "room_to_object",
+                    node.confidence, f"Expected {obj} in {room}",
+                ))
 
-
-    def _build_spatial_context(self, scene, pts_habitat) -> Dict:
-        """
-        Build spatial context for Hypothesis Node prediction
-        """
-        spatial_context = {
-            "nearby_objects": [],
-            "current_room_type": None,
-            "distance_from_start": np.linalg.norm(pts_habitat - scene.start_position)
-            if hasattr(scene, 'start_position') else 0.0
-        }
-
-        # Get nearby objects from scene
-        if hasattr(scene, 'objects') and len(scene.objects) > 0:
-            current_pos_voxel = self.habitat2voxel(pts_habitat)[:2]
-
-            # Find objects within certain radius
-            nearby_radius_voxel = 5.0 / self._voxel_size  # 5 meters in voxel units
-            for obj_id, obj_data in scene.objects.items():
-                if "bbox" in obj_data and hasattr(obj_data["bbox"], "center"):
-                    obj_center = obj_data["bbox"].center
-                    obj_center_voxel = self.habitat2voxel(obj_center)[:2]
-                    distance = np.linalg.norm(obj_center_voxel - current_pos_voxel)
-
-                    if distance < nearby_radius_voxel:
-                        class_name = obj_data.get("class_name", "unknown")
-                        spatial_context["nearby_objects"].append(class_name)
-
-        # Deduplicate nearby objects
-        spatial_context["nearby_objects"] = list(set(spatial_context["nearby_objects"]))
-
-        return spatial_context
-
-    def update_observation_history(self, snapshot: SnapShot, room_type: Optional[str] = None):
-        """
-        Update observation history for Hypothesis Node prediction.
-        Capped at 100 entries to prevent unbounded memory growth.
-        """
-        snapshot_id = snapshot.image
-        # Dedup: skip if same snapshot already recorded
-        if any(o["snapshot_id"] == snapshot_id for o in self.observation_history):
-            return
-        observation = {
-            "snapshot_id": snapshot_id,
-            "room_type": room_type,
-            "position": snapshot.position,
-            "objects": list(snapshot.cluster) if hasattr(snapshot, 'cluster') else []
-        }
-        self.observation_history.append(observation)
-        # Cap at 100 entries to bound memory
-        if len(self.observation_history) > 100:
-            self.observation_history = self.observation_history[-100:]
-
-    def _find_nearest_observed_parent(self, frontier) -> Optional[str]:
-        """
-        Rule 1 (Appendix C.1): Find the nearest observed node to link as parent.
-        Rule 3: Single-parent constraint - pick nearest (highest spatial relevance).
-        """
-        best_parent_id = None
-        best_distance = float('inf')
-        frontier_pos = frontier.position  # voxel coordinates
-        for node_id, node in self.hypothesis_graph.nodes.items():
-            if node.node_type != NodeType.OBSERVED:
+        for f in self.frontiers:
+            f.distance = np.inf
+            target = self._frontier_target(f)
+            if target is None:
                 continue
-            if node.position is None:
-                continue
-            dist = np.linalg.norm(
-                np.array(frontier_pos[:2], dtype=float) - np.array(node.position[:2], dtype=float)
+            distance, path = self.get_distance(
+                pos_habitat_to_normal(pts)[:2], self.voxel2normal(target),
+                height=pts[1], pathfinder=scene.pathfinder, input_voxel=False,
             )
-            if dist < best_distance:
-                best_distance = dist
-                best_parent_id = node_id
-        return best_parent_id
+            # A failed path search may return a Euclidean estimate for the controller.
+            if path is not None and np.isfinite(distance):
+                f.distance = float(distance)
+                graph.add_navigation_edge(current.node_id, f.hypothesis_node_id)
 
-    def _create_room_to_object_hypotheses(self, room_node_id: str, semantic_dist):
-        """
-        Rule 2 (Appendix C.2): Create child object hypothesis nodes for expected
-        objects in the predicted room category.
-        """
-        from src.hypothesis_graph import CognitiveDependency, SemanticDistribution
-        import time as _time
-        room_object_map = {
-            "bedroom": ["bed", "nightstand", "dresser", "wardrobe", "pillow"],
-            "bathroom": ["toilet", "sink", "shower", "bathtub", "mirror"],
-            "kitchen": ["stove", "oven", "refrigerator", "microwave", "sink"],
-            "living_room": ["sofa", "tv", "coffee_table", "lamp"],
-            "dining_room": ["dining_table", "chair"],
-            "hallway": ["door", "painting", "console_table"],
-            "closet": ["wardrobe", "shelf", "hanger"],
-            "office": ["desk", "chair", "monitor", "keyboard"],
-        }
-        top_cats, top_probs = semantic_dist.get_top_k(1)
-        if len(top_cats) == 0:
-            return
-        predicted_room = top_cats[0]
-        room_confidence = float(top_probs[0])
-        expected_objects = room_object_map.get(predicted_room, [])
-        if not expected_objects:
-            return
-        room_node = self.hypothesis_graph.nodes.get(room_node_id)
-        if room_node is None:
-            return
-        for obj_name in expected_objects[:3]:  # Limit to top-3 to avoid graph explosion
-            obj_prob = room_confidence * 0.5  # Discounted child confidence
-            obj_node = HypothesisNode(
-                node_id=f"obj_hyp_{obj_name}_{room_node_id}_{int(_time.time() * 1000)}",
-                node_type=NodeType.HYPOTHESIS,
-                status=NodeStatus.ACTIVE,
-                position=room_node.position,
-                semantic_dist=SemanticDistribution(
-                    categories=[obj_name],
-                    probabilities=np.array([1.0]),
-                    top_k=1,
-                ),
-                confidence=obj_prob,
-                parent_ids=[room_node_id],
-            )
-            child_id = self.hypothesis_graph.add_node(obj_node)
-            dep = CognitiveDependency(
-                parent_id=room_node_id,
-                child_id=child_id,
-                dependency_type="room_to_object",
-                confidence=obj_prob,
-                reasoning=f"Expected {obj_name} in predicted {predicted_room}",
-            )
-            try:
-                self.hypothesis_graph.add_dependency(dep)
-            except ValueError:
-                pass
-
-
-
-    def rank_frontiers_by_exploration_score(
-        self, target_category: str, current_pos=None
-    ) -> List[Tuple[int, float]]:
-        """
-        Compute exploration score S(f_j; g) for each frontier (Paper Eq. 2):
-        S = P(c_g | H_t, f_j) - lambda_d * d(f_j, p_t) + lambda_h * H[P(. | H_t, f_j)]
-        Returns list of (frontier_index, score) sorted by score descending.
-        """
-        lambda_d = self.hypothesis_graph_cfg.get("distance_weight", 0.1)
-        lambda_h = self.hypothesis_graph_cfg.get("entropy_weight", 0.05)
-        scores = []
-        cur_voxel = current_pos[:2] if current_pos is not None else np.array(self.init_points[0][:2], dtype=float)
-        for i, frontier in enumerate(self.frontiers):
-            if frontier.semantic_dist is not None:
-                goal_alignment = frontier.semantic_dist.get_expected_semantic_score(target_category)
-                entropy = frontier.semantic_dist.entropy
-            else:
-                goal_alignment = 0.0
-                entropy = 0.0
-            dist = np.linalg.norm(
-                np.array(frontier.position[:2], dtype=float) - np.array(cur_voxel[:2], dtype=float)
-            ) * self._voxel_size  # convert to meters
-            score = goal_alignment - lambda_d * dist + lambda_h * entropy
-            scores.append((i, float(score)))
-        scores.sort(key=lambda x: x[1], reverse=True)
-        return scores
+    def rank_frontiers_by_exploration_score(self, target_category: str) -> List[Tuple[int, float]]:
+        scores = [
+            (i, compute_semantic_potential_score(
+                f.semantic_dist, target_category, f.distance, self.hypothesis_graph_cfg
+            ))
+            for i, f in enumerate(self.frontiers)
+            if f.hypothesis_node_id in self.hypothesis_graph.hypothesis_nodes
+            and np.isfinite(f.distance)
+        ]
+        return sorted(scores, key=lambda item: item[1], reverse=True)
 
     def get_hypothesis_graph_statistics(self) -> Dict:
-        """
-        Get statistics from the Hypothesis Graph
-        """
         return self.hypothesis_graph.get_statistics()

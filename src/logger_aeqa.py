@@ -302,10 +302,10 @@ class Logger:
             logging.info(f"Question id {question_id} failed, {explore_dist} length")
 
         logging.info(
-            f"{self.n_total + 1}/{self.n_total_questions}: Success rate: {len(self.success_list)}/{self.n_total + 1}"
+            f"{self.n_total + 1}/{self.n_total_questions}: Answered episodes: {len(self.success_list)}/{self.n_total + 1}"
         )
         logging.info(
-            f"Mean path length for success exploration: {np.mean(list(self.path_length_list.values()))}"
+            f"Mean path length for answered episodes: {np.mean(list(self.path_length_list.values()))}"
         )
         logging.info(
             f"Filtered snapshots/Total snapshots/Total frames: {n_filtered_snapshots}/{n_total_snapshots}/{n_total_frames}"

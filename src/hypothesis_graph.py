@@ -4,7 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Iterator, Optional, Set, Tuple, Union
 
 import numpy as np
 import torch
@@ -49,7 +49,7 @@ class SemanticDistribution:
 
         valid_probs = probs[probs > 0]
         if valid_probs.size > 0:
-            self.entropy = float(-np.sum(valid_probs * np.log(valid_probs + 1e-10)))
+            self.entropy = float(-np.sum(valid_probs * np.log(valid_probs)))
 
     def get_top_k(self, k: Optional[int] = None) -> Tuple[List[str], np.ndarray]:
         """Return the highest-probability categories and their scores."""
@@ -100,7 +100,7 @@ class HypothesisNode:
     observed_class: Optional[str] = None
     confidence: float = 0.0
     associated_object: Optional[object] = None
-    feature: Optional[torch.Tensor] = None
+    feature: Optional[Union[np.ndarray, torch.Tensor]] = None
     parent_ids: List[str] = field(default_factory=list)
     child_ids: List[str] = field(default_factory=list)
     expected_observation: Optional[Dict] = None
@@ -132,6 +132,7 @@ class HypothesisGraph:
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.nodes: Dict[str, HypothesisNode] = {}
+        self.navigation_edges: Dict[str, Set[str]] = {}
         self.dependencies: Dict[str, List[CognitiveDependency]] = {}
         self.hypothesis_nodes: Set[str] = set()
         self.observed_nodes: Set[str] = set()
@@ -145,13 +146,13 @@ class HypothesisGraph:
             "total_dependencies": 0,
         }
 
-        self.semantic_residual_threshold = cfg.get("semantic_residual_threshold", 0.5)
-        self.min_dependency_confidence = cfg.get("min_dependency_confidence", 0.6)
+        self.enable_local_delete_only = cfg.get("enable_local_delete_only", False)
         self.enable_cascade_deletion = cfg.get("enable_cascade_deletion", True)
 
     def add_node(self, node: HypothesisNode) -> str:
         node_id = node.node_id
         self.nodes[node_id] = node
+        self.navigation_edges[node_id] = set()
 
         if node.node_type == NodeType.HYPOTHESIS:
             self.hypothesis_nodes.add(node_id)
@@ -164,124 +165,119 @@ class HypothesisGraph:
         self.stats["total_nodes_created"] += 1
         return node_id
 
+    def add_navigation_edge(self, first_id: str, second_id: str):
+        """Store a traversable connection independently of semantic dependencies."""
+        if first_id == second_id:
+            return
+        self.navigation_edges[first_id].add(second_id)
+        self.navigation_edges[second_id].add(first_id)
+
+    def _subgraph(self, root_id: str) -> Iterator[str]:
+        """Visit a dependency root and its descendants once in breadth-first order."""
+        seen = {root_id}
+        queue = deque([root_id])
+        while queue:
+            node_id = queue.popleft()
+            yield node_id
+            for edge in self.dependencies.get(node_id, ()):
+                if edge.child_id not in seen:
+                    seen.add(edge.child_id)
+                    queue.append(edge.child_id)
+
     def add_dependency(self, dependency: CognitiveDependency):
         parent_id = dependency.parent_id
         child_id = dependency.child_id
         if parent_id not in self.nodes or child_id not in self.nodes:
             raise ValueError(f"Dependency nodes not found: {parent_id} -> {child_id}")
 
+        if child_id in self.nodes[parent_id].child_ids:
+            return
+        if parent_id in self._subgraph(child_id):
+            raise ValueError(f"Dependency cycle: {parent_id} -> {child_id}")
+        if not 0 <= dependency.confidence <= 1:
+            raise ValueError("Dependency confidence must be in [0, 1]")
         self.dependencies.setdefault(parent_id, []).append(dependency)
 
         if parent_id not in self.nodes[child_id].parent_ids:
             self.nodes[child_id].parent_ids.append(parent_id)
-        if child_id not in self.nodes[parent_id].child_ids:
-            self.nodes[parent_id].child_ids.append(child_id)
+        self.nodes[parent_id].child_ids.append(child_id)
 
         self.stats["total_dependencies"] += 1
 
-    def verify_hypothesis_node(self, node_id: str, actual_observation: Dict) -> bool:
-        if node_id not in self.nodes:
-            raise ValueError(f"Node {node_id} not found")
-
+    def confirm_hypothesis(
+        self, node_id: str, observation: Dict, feature: torch.Tensor, residual: float
+    ):
+        """Promote a verified region using the on-site evidence."""
         node = self.nodes[node_id]
-        if node.node_type != NodeType.HYPOTHESIS:
-            raise ValueError(f"Node {node_id} is not a hypothesis node")
+        self.hypothesis_nodes.remove(node_id)
+        self._unlink_parents(node)
+        node.semantic_residual = residual
+        node.actual_observation = {
+            "semantic_class": observation["semantic_class"],
+            "detected_objects": list(observation["detected_objects"]),
+        }
+        node.feature = feature
+        node.upgrade_to_observed(observation["semantic_class"], 1.0 - residual)
+        self.observed_nodes.add(node_id)
+        self.stats["hypothesis_nodes_verified"] += 1
 
-        node.actual_observation = actual_observation
-        semantic_residual = self._compute_semantic_residual(node, actual_observation)
-        node.semantic_residual = semantic_residual
-
-        if semantic_residual < self.semantic_residual_threshold:
-            predicted_class = node.semantic_dist.categories[
-                np.argmax(node.semantic_dist.probabilities)
-            ]
-            node.upgrade_to_observed(predicted_class, 1.0 - semantic_residual)
-            self.hypothesis_nodes.discard(node_id)
-            self.observed_nodes.add(node_id)
-            self.stats["hypothesis_nodes_verified"] += 1
-            return True
-
-        falsification_reason = actual_observation.get(
-            "falsification_reason", "High semantic residual"
-        )
-        node.mark_falsified(falsification_reason, semantic_residual)
-        self.hypothesis_nodes.discard(node_id)
-        self.falsified_nodes.add(node_id)
+    def refute_hypothesis(self, node_id: str, reason: str, residual: float) -> List[str]:
+        """Apply full correction or the selected Table 4 ablation."""
+        node = self.nodes[node_id]
         self.stats["hypothesis_nodes_falsified"] += 1
-
-        if self.enable_cascade_deletion:
-            deleted_count = self.cascade_delete(node_id)
-            print(
-                f"[Hypothesis Graph] Falsified node {node_id}, "
-                f"cascade deleted {deleted_count} dependent nodes"
-            )
-        return False
-
-    def _compute_semantic_residual(
-        self, node: HypothesisNode, actual_observation: Dict
-    ) -> float:
-        if node.semantic_dist is None:
-            return 1.0
-
-        actual_class = actual_observation.get("semantic_class") or actual_observation.get(
-            "observed_class"
-        )
-        if actual_class is None:
-            return 1.0
-
-        expected_prob = node.semantic_dist.get_expected_semantic_score(actual_class)
-        return 1.0 - expected_prob
-
-    def cascade_delete(self, falsified_node_id: str) -> int:
-        deleted_nodes = set()
-        queue = deque([falsified_node_id])
-
-        while queue:
-            current_id = queue.popleft()
-            for dep in self.dependencies.get(current_id, []):
-                child_id = dep.child_id
-                if child_id in deleted_nodes or child_id not in self.nodes:
-                    continue
-
-                child_node = self.nodes[child_id]
-                child_node.status = NodeStatus.INVALIDATED
-                child_node.falsification_reason = (
-                    f"Dependent on falsified node {current_id}"
-                )
-                deleted_nodes.add(child_id)
-                queue.append(child_id)
-
-        for node_id in deleted_nodes:
+        if self.enable_local_delete_only:
+            node.mark_falsified(reason, residual)
             self._remove_node(node_id)
+            return [node_id]
+        if self.enable_cascade_deletion:
+            node.mark_falsified(reason, residual)
+            return self.cascade_delete(node_id)
 
-        self.stats["cascade_deletions"] += len(deleted_nodes)
-        return len(deleted_nodes)
+        node.confidence *= max(0.0, 1.0 - residual)
+        node.semantic_residual = residual
+        node.falsification_reason = reason
+        node.last_update_time = time.time()
+        return []
+
+    def cascade_delete(self, node_id: str, *, count: bool = True) -> List[str]:
+        """Retract the root and every reachable dependent, including shared children."""
+        if node_id not in self.nodes:
+            return []
+        removed = list(self._subgraph(node_id))
+        for current_id in removed:
+            self._remove_node(current_id)
+        if count:
+            self.stats["cascade_deletions"] += len(removed)
+        return removed
 
     def _remove_node(self, node_id: str):
         if node_id not in self.nodes:
             return
 
-        node = self.nodes[node_id]
+        node = self.nodes.pop(node_id)
+        node.status = NodeStatus.INVALIDATED
         self.hypothesis_nodes.discard(node_id)
         self.observed_nodes.discard(node_id)
         self.falsified_nodes.discard(node_id)
+        for neighbor in self.navigation_edges.pop(node_id):
+            self.navigation_edges[neighbor].remove(node_id)
 
-        if node_id in self.dependencies:
-            del self.dependencies[node_id]
+        self.dependencies.pop(node_id, None)
+        self._unlink_parents(node)
+        for child in node.child_ids:
+            self.nodes[child].parent_ids.remove(node_id)
 
-        for parent_id in node.parent_ids:
-            if parent_id in self.nodes and node_id in self.nodes[parent_id].child_ids:
-                self.nodes[parent_id].child_ids.remove(node_id)
-            if parent_id in self.dependencies:
-                self.dependencies[parent_id] = [
-                    dep for dep in self.dependencies[parent_id] if dep.child_id != node_id
-                ]
-
-        for child_id in node.child_ids:
-            if child_id in self.nodes and node_id in self.nodes[child_id].parent_ids:
-                self.nodes[child_id].parent_ids.remove(node_id)
-
-        del self.nodes[node_id]
+    def _unlink_parents(self, node: HypothesisNode):
+        """A real observation no longer depends on its predicted premises."""
+        node_id = node.node_id
+        for parent in node.parent_ids:
+            self.nodes[parent].child_ids.remove(node_id)
+            edges = [e for e in self.dependencies[parent] if e.child_id != node_id]
+            if edges:
+                self.dependencies[parent] = edges
+            else:
+                del self.dependencies[parent]
+        node.parent_ids.clear()
 
     def get_active_hypothesis_nodes(self) -> List[HypothesisNode]:
         return [
@@ -326,6 +322,8 @@ class HypothesisGraph:
         return {
             **self.stats,
             "current_total_nodes": len(self.nodes),
+            "current_navigation_edges": sum(map(len, self.navigation_edges.values())) // 2,
+            "current_dependencies": sum(map(len, self.dependencies.values())),
             "current_hypothesis_nodes": len(self.hypothesis_nodes),
             "current_observed_nodes": len(self.observed_nodes),
             "current_falsified_nodes": len(self.falsified_nodes),
@@ -388,6 +386,7 @@ def create_hypothesis_node_from_frontier(
         position=frontier.position,
         orientation=frontier.orientation,
         semantic_dist=semantic_dist,
+        confidence=float(np.max(semantic_dist.probabilities)),
         associated_object=frontier,
         feature=frontier.feature if hasattr(frontier, "feature") else None,
     )

@@ -122,7 +122,7 @@ def get_step_info(step, verbose=False):
 
     # 3 prefiltering, note that we need the obj_id_mapping
     keep_index = list(range(len(snapshot_imgs)))
-    if step.get("use_prefiltering") is True:
+    if step.get("use_prefiltering") and len(seen_classes) > step["top_k_categories"]:
         n_prev_snapshot = len(snapshot_imgs)
         snapshot_classes, keep_index = prefiltering(
             question,
@@ -301,6 +301,9 @@ def prefiltering(
     if verbose:
         logging.info(f"Prefiltering selected classes: {selected_classes}")
 
+    if not selected_classes:
+        return snapshot_classes, list(range(len(snapshot_classes)))
+
     keep_index = [
         i
         for i in range(len(snapshot_classes))
@@ -347,6 +350,9 @@ def explore_step(step, cfg, verbose=False):
                 message += f"[{c[1][:10]}...]"
         logging.info(message)
 
+    if not frontier_imgs and not snapshot_imgs:
+        return None, [], None, 0
+
     retry_bound = 3
     final_response = None
     final_reason = None
@@ -360,7 +366,7 @@ def explore_step(step, cfg, verbose=False):
         full_response = full_response.strip()
         if "\n" in full_response:
             full_response = full_response.split("\n")
-            response, reason = full_response[0], full_response[-1]
+            response, reason = full_response[0], " ".join(full_response[1:])
             response, reason = response.strip(), reason.strip()
         else:
             response = full_response
@@ -376,6 +382,7 @@ def explore_step(step, cfg, verbose=False):
         response_valid = False
         if (
             choice_type == "snapshot"
+            and reason
             and choice_id.isdigit()
             and 0 <= int(choice_id) < len(snapshot_imgs)
         ):

@@ -14,6 +14,7 @@ import copy
 
 from habitat_sim.utils.common import (
     quat_to_coeffs,
+    quat_from_coeffs,
     quat_from_angle_axis,
     quat_from_two_vectors,
 )
@@ -114,6 +115,8 @@ class Scene:
             "camera_tilt": cfg.camera_tilt_deg * np.pi / 180,
         }
         sim_cfg = make_semantic_cfg(sim_settings)
+        # Image goals use an absolute camera pose, independent of the navigation rig.
+        sim_cfg.agents.append(habitat_sim.agent.AgentConfiguration(sensor_specifications=[]))
         self.simulator = habitat_sim.Simulator(sim_cfg)
         self.pathfinder = self.simulator.pathfinder
         self.pathfinder.seed(cfg.seed)
@@ -175,6 +178,25 @@ class Scene:
         self.snapshots = {}
         self.frames = {}
         self.all_observations = {}
+
+    def get_image_goal(self, goal):
+        """Render the dataset's selected image without changing the agent pose."""
+        camera = self.simulator.get_agent(1)
+        if "image_goal" not in camera._sensors:
+            spec = habitat_sim.CameraSensorSpec()
+            spec.uuid = "image_goal"
+            spec.sensor_type = habitat_sim.SensorType.COLOR
+            spec.position = [0.0, 0.0, 0.0]
+            spec.resolution = goal["image_dimensions"]
+            spec.hfov = goal["hfov"]
+            self.simulator.add_sensor(spec, agent_id=1)
+        sensor = camera._sensors["image_goal"]
+        sensor.fov = goal["hfov"]
+        state = habitat_sim.AgentState()
+        state.position = np.asarray(goal["position"])
+        state.rotation = quat_from_coeffs(np.asarray(goal["rotation"]))
+        camera.set_state(state)
+        return self.simulator.get_sensor_observations(agent_ids=1)["image_goal"][..., :3]
 
     def get_observation(self, pts, angle=None, rotation=None):
         assert (angle is None) ^ (
@@ -323,6 +345,9 @@ class Scene:
         results = self.detection_model.predict(image_rgb, conf=0.1, verbose=False)
         confidences = results[0].boxes.conf.cpu().numpy()
         detection_class_ids = results[0].boxes.cls.cpu().numpy().astype(int)
+        self.visible_classes = sorted({
+            obj_classes.get_classes_arr()[idx] for idx in detection_class_ids
+        })
         detection_class_labels = [
             f"{obj_classes.get_classes_arr()[class_id]} {class_idx}"
             for class_idx, class_id in enumerate(detection_class_ids)

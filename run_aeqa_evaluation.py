@@ -1,4 +1,5 @@
 import os
+import shutil
 
 os.environ["TRANSFORMERS_VERBOSITY"] = "error"  # disable warning
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -35,7 +36,7 @@ from src.tsdf_planner import TSDFPlanner, Frontier, SnapShot
 from src.scene_aeqa import Scene
 from src.utils import resize_image, get_pts_angle_aeqa
 from src.query_vlm_aeqa import query_vlm_for_response
-from src.query_vlm_hypothesis import infer_room_type_from_objects
+from src.query_vlm_hypothesis import update_visited_region, verify_arrival
 from src.semantic_critic import SemanticCritic
 from src.logger_aeqa import Logger
 from src.const import *
@@ -52,6 +53,7 @@ def main(cfg, start_ratio=0.0, end_ratio=1.0):
 
     random.seed(cfg.seed)
     np.random.seed(cfg.seed)
+    torch.manual_seed(cfg.seed)
 
     # Load dataset
     questions_list = json.load(open(cfg.questions_list_path, "r"))
@@ -74,7 +76,7 @@ def main(cfg, start_ratio=0.0, end_ratio=1.0):
     logging.info(f"Load SAM model {cfg.sam_model_name} successful!")
 
     clip_model, _, clip_preprocess = open_clip.create_model_and_transforms(
-        "ViT-B-32", "laion2b_s34b_b79k"  # "ViT-H-14", "laion2b_s32b_b79k"
+        "ViT-B-32", cfg.get("clip_pretrained", "laion2b_s34b_b79k")
     )
     clip_tokenizer = open_clip.get_tokenizer("ViT-B-32")
     logging.info(f"Load CLIP model successful!")
@@ -156,6 +158,7 @@ def main(cfg, start_ratio=0.0, end_ratio=1.0):
         # run steps
         task_success = False
         cnt_step = -1
+        frame_idx = 0
 
         gpt_answer = None
         n_filtered_snapshots = 0
@@ -200,7 +203,7 @@ def main(cfg, start_ratio=0.0, end_ratio=1.0):
                         pts=pts,
                         pts_voxel=tsdf_planner.habitat2voxel(pts),
                         img_path=obs_file_name,
-                        frame_idx=cnt_step * total_views + view_idx,
+                        frame_idx=frame_idx,
                         target_obj_mask=None,
                     )
                     resized_rgb = resize_image(rgb, cfg.prompt_h, cfg.prompt_w)
@@ -210,14 +213,14 @@ def main(cfg, start_ratio=0.0, end_ratio=1.0):
                         plt.imsave(
                             os.path.join(eps_snapshot_dir, obs_file_name), annotated_rgb
                         )
-                    else:
-                        plt.imsave(os.path.join(eps_snapshot_dir, obs_file_name), rgb)
                     all_added_obj_ids += added_obj_ids
 
                 # Clean up or merge redundant objects periodically
                 scene.periodic_cleanup_objects(
-                    frame_idx=cnt_step * total_views + view_idx, pts=pts
+                    frame_idx=frame_idx, pts=pts
                 )
+
+                frame_idx += 1
 
                 # Update depth map, occupancy map
                 tsdf_planner.integrate(
@@ -249,15 +252,9 @@ def main(cfg, start_ratio=0.0, end_ratio=1.0):
                 f"Step {cnt_step}, update snapshots, {len(scene.objects)} objects, {len(scene.snapshots)} snapshots"
             )
 
-            # Update observation history for hypothesis prediction
-            for snap_key, snapshot in scene.snapshots.items():
-                obj_names = [
-                    scene.objects[oid]["class_name"]
-                    for oid in snapshot.cluster
-                    if oid in scene.objects
-                ]
-                room_type = infer_room_type_from_objects(obj_names)
-                tsdf_planner.update_observation_history(snapshot, room_type)
+            update_visited_region(
+                tsdf_planner, scene, semantic_critic, pts, angle, rgb, cfg
+            )
 
             # (3) Update the Frontier Snapshots
             update_success = tsdf_planner.update_frontier_map(
@@ -271,10 +268,7 @@ def main(cfg, start_ratio=0.0, end_ratio=1.0):
             )
             if not update_success:
                 logging.info("Warning! Update frontier map failed!")
-                if cnt_step == 0:  # if the first step fails, we should stop
-                    logging.info(
-                        f"Question id {question_id} invalid: update_frontier_map failed!"
-                    )
+                if not scene.snapshots and tsdf_planner.max_point is None:
                     break
 
             # (4) Choose the next navigation point by querying the VLM
@@ -341,41 +335,10 @@ def main(cfg, start_ratio=0.0, end_ratio=1.0):
             logger.log_step(pts_voxel=pts_voxel)
             logging.info(f"Current position: {pts}, {logger.explore_dist:.3f}")
 
-            # (5.5) Phase II: Verify hypothesis node on frontier arrival
-            if (
-                semantic_critic is not None
-                and type(max_point_choice) == Frontier
-                and target_arrived
-                and hasattr(max_point_choice, "hypothesis_node_id")
-                and max_point_choice.hypothesis_node_id is not None
-            ):
-                detected_obj_names = [
-                    scene.objects[oid]["class_name"]
-                    for oid in all_added_obj_ids
-                    if oid in scene.objects
-                ]
-                from src.query_vlm_hypothesis import verify_hypothesis_node_arrival
-                verification_result = verify_hypothesis_node_arrival(
-                    frontier=max_point_choice,
-                    scene=scene,
-                    tsdf_planner=tsdf_planner,
-                    semantic_critic=semantic_critic,
-                    actual_rgb=rgb,
-                    actual_depth=depth,
-                    detected_objects=detected_obj_names,
+            if target_arrived:
+                verify_arrival(
+                    tsdf_planner, scene, semantic_critic, max_point_choice, pts, angle, cfg
                 )
-                logging.info(f"[Phase II] Verification: {verification_result}")
-                if verification_result.get("is_falsified", False):
-                    if cfg.hypothesis.get("enable_cascade_deletion", True):
-                        tsdf_planner.hypothesis_graph.prune_falsified_nodes()
-                    elif cfg.hypothesis.get("enable_local_delete_only", False):
-                        # Local delete only: remove just the falsified node, no cascade
-                        node_id = verification_result.get("hypothesis_node_id")
-                        if node_id and node_id in tsdf_planner.hypothesis_graph.nodes:
-                            tsdf_planner.hypothesis_graph._remove_node(node_id)
-                    logging.info(
-                        f"[Phase II] Hypothesis graph stats: {tsdf_planner.get_hypothesis_graph_statistics()}"
-                    )
 
             # sanity check about objects, scene graph, snapshots, ...
             scene.sanity_check(cfg=cfg)
@@ -396,19 +359,18 @@ def main(cfg, start_ratio=0.0, end_ratio=1.0):
 
             # (6) Check if the agent has arrived at the target to finish the question
             if type(max_point_choice) == SnapShot and target_arrived:
-                # when the target is a snapshot, and the agent arrives at the target
-                # we consider the question is finished and save the chosen target snapshot
-                snapshot_filename = max_point_choice.image.split(".")[0]
-                os.system(
-                    f"cp {os.path.join(eps_snapshot_dir, max_point_choice.image)} {os.path.join(eps_chosen_snapshot_dir, f'snapshot_{snapshot_filename}.png')}"
-                )
-
-                task_success = True
+                if cfg.save_visualization:
+                    shutil.copyfile(
+                        os.path.join(eps_snapshot_dir, max_point_choice.image),
+                        os.path.join(eps_chosen_snapshot_dir, f"snapshot_{max_point_choice.image}"),
+                    )
+                task_success = bool(gpt_answer and gpt_answer.strip())
                 logging.info(
                     f"Question id {question_id} finished after arriving at target!"
                 )
                 break
 
+        logging.info("Final HGR statistics: %s", tsdf_planner.get_hypothesis_graph_statistics())
         logger.log_episode_result(
             success=task_success,
             question_id=question_id,
@@ -430,7 +392,7 @@ def main(cfg, start_ratio=0.0, end_ratio=1.0):
 
         if not cfg.save_visualization:
             # clear up the stored images to save memory
-            os.system(f"rm -r {episode_dir}")
+            shutil.rmtree(episode_dir)
 
     logger.save_results()
     # aggregate the results from different splits into a single file
@@ -457,7 +419,7 @@ if __name__ == "__main__":
         str(cfg.output_dir), f"log_{args.start_ratio:.2f}_{args.end_ratio:.2f}.log"
     )
 
-    os.system(f"cp {args.cfg_file} {cfg.output_dir}")
+    OmegaConf.save(cfg, os.path.join(cfg.output_dir, "config.yaml"))
 
     class ElapsedTimeFormatter(logging.Formatter):
         def __init__(self, fmt=None, datefmt=None):
@@ -477,7 +439,7 @@ if __name__ == "__main__":
         level=logging.INFO,
         format="%(message)s",
         handlers=[
-            logging.FileHandler(logging_path, mode="w"),
+            logging.FileHandler(logging_path, mode="a"),
             logging.StreamHandler(),
         ],
     )

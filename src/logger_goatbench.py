@@ -524,13 +524,9 @@ class Logger:
             subtask_metadata["question"] = (
                 f"Could you find the exact object captured at the center of the following image? You need to pay attention to the environment and find the exact object."
             )
-            view_pos_dict = subtask_goal[0]["view_points"][0]["agent_state"]
-            obs, _ = scene.get_observation(
-                pts=view_pos_dict["position"], rotation=view_pos_dict["rotation"]
-            )
             plt.imsave(
                 os.path.join(self.output_dir, subtask_id, "image_goal.png"),
-                obs["color_sensor"],
+                scene.get_image_goal(subtask_goal[0]["image_goal"]),
             )
             subtask_metadata["image"] = f"{self.output_dir}/{subtask_id}/image_goal.png"
 

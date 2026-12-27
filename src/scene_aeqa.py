@@ -329,6 +329,9 @@ class Scene:
         results = self.detection_model.predict(image_rgb, conf=0.1, verbose=False)
         confidences = results[0].boxes.conf.cpu().numpy()
         detection_class_ids = results[0].boxes.cls.cpu().numpy().astype(int)
+        self.visible_classes = sorted({
+            obj_classes.get_classes_arr()[idx] for idx in detection_class_ids
+        })
         detection_class_labels = [
             f"{obj_classes.get_classes_arr()[class_id]} {class_idx}"
             for class_idx, class_id in enumerate(detection_class_ids)

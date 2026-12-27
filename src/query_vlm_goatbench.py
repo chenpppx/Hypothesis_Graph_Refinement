@@ -7,24 +7,7 @@ from src.eval_utils_gpt_goatbench import explore_step
 from src.utils import resize_image
 from src.tsdf_planner import TSDFPlanner, SnapShot, Frontier
 from src.scene_goatbench import Scene
-
-
-
-def _infer_target_category(question: str):
-    """Simple heuristic to guess target room category from question text."""
-    q = question.lower()
-    room_keywords = {
-        "bedroom": ["bed", "sleep", "bedroom", "pillow", "nightstand"],
-        "bathroom": ["bath", "shower", "toilet", "bathroom", "sink"],
-        "kitchen": ["cook", "kitchen", "stove", "fridge", "refrigerator", "oven"],
-        "living_room": ["living", "sofa", "couch", "tv", "television"],
-        "dining_room": ["dining", "eat", "table"],
-        "office": ["desk", "office", "computer", "monitor"],
-    }
-    for room, keywords in room_keywords.items():
-        if any(kw in q for kw in keywords):
-            return room
-    return None
+from src.query_vlm_hypothesis import prepare_frontier_choices
 
 
 def query_vlm_for_response(
@@ -96,29 +79,6 @@ def query_vlm_for_response(
                 }
             )
 
-    # prepare frontier with hypothesis semantics
-    step_dict["frontier_imgs"] = [
-        frontier.feature for frontier in tsdf_planner.frontiers
-    ]
-    step_dict["frontier_semantic_predictions"] = []
-    for frontier in tsdf_planner.frontiers:
-        if hasattr(frontier, "semantic_dist") and frontier.semantic_dist is not None:
-            top_cats, top_probs = frontier.semantic_dist.get_top_k(3)
-            step_dict["frontier_semantic_predictions"].append({
-                "predicted_categories": top_cats,
-                "probabilities": [float(p) for p in top_probs],
-                "entropy": float(frontier.semantic_dist.entropy),
-            })
-        else:
-            step_dict["frontier_semantic_predictions"].append(None)
-
-    # Sort frontiers by exploration score if hypothesis refinement is enabled
-    if cfg.get("hypothesis", {}).get("enable_hypothesis_refinement", False):
-        target_category = _infer_target_category(subtask_metadata["question"])
-        if target_category and len(tsdf_planner.frontiers) > 0:
-            scored = tsdf_planner.rank_frontiers_by_exploration_score(target_category, None)
-            step_dict["frontier_scores"] = {idx: score for idx, score in scored}
-
     # prepare egocentric views
     if cfg.egocentric_views:
         step_dict["egocentric_views"] = rgb_egocentric_views
@@ -129,6 +89,8 @@ def query_vlm_for_response(
     step_dict["task_type"] = subtask_metadata["task_type"]
     step_dict["class"] = subtask_metadata["class"]
     step_dict["image"] = subtask_metadata["image"]
+
+    frontier_choices = prepare_frontier_choices(tsdf_planner, step_dict)
 
     # query vlm
     (
@@ -210,13 +172,13 @@ def query_vlm_for_response(
         return max_point_choice, n_filtered_snapshots
     else:  # target_type == "frontier"
         target_index = int(target_index)
-        if target_index < 0 or target_index >= len(tsdf_planner.frontiers):
+        if target_index < 0 or target_index >= len(frontier_choices):
             logging.info(
                 f"Predicted frontier target index out of range: {target_index}, failed!"
             )
             return None
-        target_point = tsdf_planner.frontiers[target_index].position
+        target_point = frontier_choices[target_index].position
         logging.info(f"Next choice: Frontier at {target_point}")
-        pred_target_frontier = tsdf_planner.frontiers[target_index]
+        pred_target_frontier = frontier_choices[target_index]
 
         return pred_target_frontier, n_filtered_snapshots

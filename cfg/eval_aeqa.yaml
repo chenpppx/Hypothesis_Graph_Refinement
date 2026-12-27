@@ -3,13 +3,13 @@ seed: 77
 exp_name: "exp_eval_aeqa"
 output_parent_dir: "results"
 scene_dataset_config_path: "data/hm3d_annotated_basis.scene_dataset_config.json"
-scene_data_path: "/root/autodl-tmp/HGR/data"
-questions_list_path: 'data/aeqa_questions-41.json'
+scene_data_path: "data/hm3d"
+questions_list_path: 'data/aeqa_questions-184.json'
 
 concept_graph_config_path: "cfg/concept_graph_default.yaml"
 
 # major settings
-choose_every_step: true  # whether to query vlm at each step, or only after arriving at the navigation target
+choose_every_step: false  # hold the selected frontier through on-site verification
 egocentric_views: true  # whether to add egocentric views when prompting vlm
 prefiltering: true  # whether to use prefiltering (you in fact cannot turn this off, since otherwise it will exceed the context length limit)
 top_k_categories: 10  # keep the top k relevant categories during prefiltering
@@ -78,12 +78,14 @@ hypothesis:
   enable_hypothesis_refinement: true
   enable_vlm_hypothesis_prediction: true
   hypothesis_node_top_k_categories: 5
+  context_radius: 3.5
+  distance_weight: 0.15
+  entropy_weight: 0.10
   semantic_residual_threshold: 0.5
   residual_weight_category: 0.4
   residual_weight_feature: 0.3
   residual_weight_objects: 0.3
   enable_cascade_deletion: true
-  min_dependency_confidence: 0.6
-  enable_vlm_causality_diagnosis: true
+  enable_vlm_causality_diagnosis: false
   use_hypothesis_node_semantics_in_prompt: true
   enable_local_delete_only: false

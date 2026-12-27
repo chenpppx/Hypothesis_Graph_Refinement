@@ -4,10 +4,10 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from PIL import Image
 import torch
 import torch.nn.functional as F
 
-from src.eval_utils_gpt_aeqa import call_openai_api, encode_tensor2base64
 from src.hypothesis_graph import HypothesisGraph, HypothesisNode, SemanticDistribution
 
 
@@ -22,6 +22,9 @@ class FalsificationReport:
     textual_explanation: str
     cascade_deleted_nodes: List[str]
     confidence: float
+    residual_category: float
+    residual_feature: float
+    residual_objects: float
 
 
 class SemanticCritic:
@@ -32,7 +35,6 @@ class SemanticCritic:
         self.hypothesis_graph = hypothesis_graph
         self.semantic_residual_threshold = cfg.get("semantic_residual_threshold", 0.5)
         self.enable_vlm_diagnosis = cfg.get("enable_vlm_causality_diagnosis", True)
-        self.min_falsification_confidence = cfg.get("min_falsification_confidence", 0.7)
         self.clip_model = None
         self.clip_preprocess = None
         self.stats = {
@@ -43,8 +45,28 @@ class SemanticCritic:
         }
 
     def set_clip_model(self, clip_model, clip_preprocess):
-        self.clip_model = clip_model
+        self.clip_model = clip_model.eval()
         self.clip_preprocess = clip_preprocess
+
+    @torch.no_grad()
+    def encode_image(self, rgb: np.ndarray) -> torch.Tensor:
+        """Return a normalized CLIP embedding of an RGB observation."""
+        if self.clip_model is None or self.clip_preprocess is None:
+            raise RuntimeError("Set the CLIP model and preprocessing before verification")
+        device = next(self.clip_model.parameters()).device
+        image = self.clip_preprocess(Image.fromarray(rgb).convert("RGB"))
+        features = self.clip_model.encode_image(image.unsqueeze(0).to(device))
+        return F.normalize(features[0].float(), dim=0)
+
+    @staticmethod
+    def _compute_object_residual(predicted: List[str], detected: List[str]) -> float:
+        """Jaccard distance between predicted and on-site object classes (Eq. 6)."""
+        def labels(objects):
+            return {obj.lower().replace("_", " ").strip() for obj in objects}
+
+        expected, actual = labels(predicted), labels(detected)
+        union = expected | actual
+        return 1.0 - len(expected & actual) / len(union) if union else 0.0
 
     def verify_hypothesis_node_arrival(
         self,
@@ -52,185 +74,70 @@ class SemanticCritic:
         actual_observation: Dict,
         scene_objects: Dict,
     ) -> FalsificationReport:
+        """Verify a frontier from the new view and detections at its destination."""
         del scene_objects
+        node = hypothesis_node
+        if node.node_id not in self.hypothesis_graph.hypothesis_nodes:
+            raise ValueError(f"Expected an unverified hypothesis: {node.node_id}")
+
+        actual_class = actual_observation["semantic_class"]
+        category = 1.0 - node.semantic_dist.get_expected_semantic_score(actual_class)
+        predicted_feature = self.encode_image(node.feature)
+        actual_feature = self.encode_image(actual_observation["rgb_image"])
+        similarity = torch.dot(predicted_feature, actual_feature).clamp(-1, 1)
+        feature = 1.0 - similarity.item()
+        objects = self._compute_object_residual(
+            node.expected_observation["detected_objects"],
+            actual_observation["detected_objects"],
+        )
+        residual = (
+            self.cfg.get("residual_weight_category", 0.4) * category
+            + self.cfg.get("residual_weight_feature", 0.3) * feature
+            + self.cfg.get("residual_weight_objects", 0.3) * objects
+        )
+        is_falsified = residual > self.semantic_residual_threshold
+        physical_cause = None
+        removed = []
+        if is_falsified:
+            explanation = "Semantic residual exceeds threshold"
+            if self.enable_vlm_diagnosis:
+                physical_cause, explanation = self._diagnose_falsification_cause(
+                    node, actual_observation
+                )
+                if physical_cause:
+                    causes = self.stats["hallucination_types"]
+                    causes[physical_cause] = causes.get(physical_cause, 0) + 1
+
+            removed = self.hypothesis_graph.refute_hypothesis(
+                node.node_id, explanation, residual
+            )
+            self.stats["falsifications"] += 1
+        else:
+            explanation = f"Verified as {actual_class}"
+            self.hypothesis_graph.confirm_hypothesis(
+                node.node_id, actual_observation, actual_feature, residual
+            )
+            self.stats["successful_verifications"] += 1
         self.stats["total_verifications"] += 1
 
-        semantic_residual = self._compute_semantic_residual(
-            hypothesis_node, actual_observation
-        )
-        is_falsified = semantic_residual > self.semantic_residual_threshold
-
-        physical_cause = None
-        textual_explanation = ""
-        cascade_deleted_nodes: List[str] = []
-
-        if is_falsified:
-            if self.enable_vlm_diagnosis:
-                physical_cause, textual_explanation = self._diagnose_falsification_cause(
-                    hypothesis_node, actual_observation
-                )
-            else:
-                physical_cause = None
-                textual_explanation = "Semantic residual exceeds threshold"
-
-            if physical_cause:
-                self.stats["hallucination_types"][physical_cause] = (
-                    self.stats["hallucination_types"].get(physical_cause, 0) + 1
-                )
-
-            cascade_deleted_nodes = self._get_cascade_deleted_node_ids(
-                hypothesis_node.node_id
-            )
-            self.hypothesis_graph.nodes[hypothesis_node.node_id].mark_falsified(
-                reason=textual_explanation,
-                residual=semantic_residual,
-            )
-            self.hypothesis_graph.hypothesis_nodes.discard(hypothesis_node.node_id)
-            self.hypothesis_graph.falsified_nodes.add(hypothesis_node.node_id)
-            self.hypothesis_graph.stats["hypothesis_nodes_falsified"] += 1
-            self.hypothesis_graph.cascade_delete(hypothesis_node.node_id)
-            self.stats["falsifications"] += 1
-
-            print(
-                f"""
-[Semantic Critic] FALSIFICATION DETECTED
-  Node ID: {hypothesis_node.node_id}
-  Semantic Residual: {semantic_residual:.3f}
-  Physical Cause: {physical_cause}
-  Explanation: {textual_explanation}
-  Cascade Deleted: {len(cascade_deleted_nodes)} nodes
-"""
-            )
-        else:
-            predicted_class = hypothesis_node.semantic_dist.categories[
-                np.argmax(hypothesis_node.semantic_dist.probabilities)
-            ]
-            hypothesis_node.upgrade_to_observed(
-                observed_class=predicted_class,
-                confidence=1.0 - semantic_residual,
-            )
-            self.hypothesis_graph.hypothesis_nodes.discard(hypothesis_node.node_id)
-            self.hypothesis_graph.observed_nodes.add(hypothesis_node.node_id)
-            self.hypothesis_graph.stats["hypothesis_nodes_verified"] += 1
-            self.stats["successful_verifications"] += 1
-            textual_explanation = f"Verified as {predicted_class}"
-
-            print(
-                f"""
-[Semantic Critic] VERIFICATION PASSED
-  Node ID: {hypothesis_node.node_id}
-  Predicted: {predicted_class}
-  Residual: {semantic_residual:.3f}
-"""
-            )
-
         return FalsificationReport(
-            node_id=hypothesis_node.node_id,
-            semantic_residual=semantic_residual,
+            node_id=node.node_id,
+            semantic_residual=residual,
             is_falsified=is_falsified,
             physical_cause=physical_cause,
-            textual_explanation=textual_explanation,
-            cascade_deleted_nodes=cascade_deleted_nodes,
-            confidence=abs(semantic_residual - self.semantic_residual_threshold),
+            textual_explanation=explanation,
+            cascade_deleted_nodes=removed,
+            confidence=abs(residual - self.semantic_residual_threshold),
+            residual_category=category,
+            residual_feature=feature,
+            residual_objects=objects,
         )
-
-    def _compute_semantic_residual(
-        self, hypothesis_node: HypothesisNode, actual_observation: Dict
-    ) -> float:
-        if "semantic_class" in actual_observation:
-            actual_class = actual_observation["semantic_class"]
-            expected_prob = hypothesis_node.semantic_dist.get_expected_semantic_score(
-                actual_class
-            )
-            residual_category = 1.0 - expected_prob
-        else:
-            residual_category = 0.5
-
-        if self.clip_model is not None and hypothesis_node.feature is not None:
-            residual_feature = self._compute_feature_residual(
-                hypothesis_node.feature,
-                actual_observation.get("rgb_image"),
-            )
-        else:
-            residual_feature = 0.5
-
-        residual_objects = self._compute_object_residual(
-            hypothesis_node.semantic_dist,
-            actual_observation.get("detected_objects", []),
-        )
-
-        w1 = self.cfg.get("residual_weight_category", 0.4)
-        w2 = self.cfg.get("residual_weight_feature", 0.3)
-        w3 = self.cfg.get("residual_weight_objects", 0.3)
-
-        return float(w1 * residual_category + w2 * residual_feature + w3 * residual_objects)
-
-    def _compute_feature_residual(
-        self, expected_feature: torch.Tensor, actual_image: Optional[np.ndarray]
-    ) -> float:
-        if actual_image is None or self.clip_model is None or self.clip_preprocess is None:
-            return 0.5
-
-        try:
-            from PIL import Image
-
-            actual_pil = Image.fromarray(actual_image)
-            actual_tensor = self.clip_preprocess(actual_pil).unsqueeze(0)
-            with torch.no_grad():
-                actual_feature = self.clip_model.encode_image(actual_tensor)
-                actual_feature = F.normalize(actual_feature, dim=-1)
-
-            expected_feature_norm = F.normalize(expected_feature.unsqueeze(0), dim=-1)
-            similarity = F.cosine_similarity(
-                expected_feature_norm, actual_feature, dim=-1
-            )
-            return 1.0 - float(similarity.item())
-        except Exception as exc:
-            print(f"[Semantic Critic] Error computing feature residual: {exc}")
-            return 0.5
-
-    def _compute_object_residual(
-        self,
-        semantic_dist: Optional[SemanticDistribution],
-        detected_objects: List[str],
-    ) -> float:
-        if semantic_dist is None or not detected_objects:
-            return 0.5
-
-        room_object_map = {
-            "bedroom": {"bed", "nightstand", "dresser", "wardrobe", "pillow"},
-            "bathroom": {"toilet", "sink", "shower", "bathtub", "mirror"},
-            "kitchen": {"stove", "oven", "refrigerator", "microwave", "sink"},
-            "living_room": {"sofa", "tv", "coffee_table", "lamp"},
-            "dining_room": {"dining_table", "chair"},
-            "hallway": {"door", "painting", "console_table"},
-            "closet": {"wardrobe", "shelf", "hanger"},
-            "office": {"desk", "chair", "monitor", "keyboard"},
-        }
-
-        detected_set = {obj.lower() for obj in detected_objects}
-        weighted_match = 0.0
-        weight_total = 0.0
-
-        for category, probability in zip(
-            semantic_dist.categories, semantic_dist.probabilities
-        ):
-            expected_objects = room_object_map.get(category, set())
-            if not expected_objects:
-                continue
-            overlap = len(detected_set & expected_objects)
-            union = len(detected_set | expected_objects)
-            match_score = overlap / max(union, 1)
-            weighted_match += float(probability) * match_score
-            weight_total += float(probability)
-
-        if weight_total == 0:
-            return 0.5
-        return 1.0 - weighted_match / weight_total
 
     def _diagnose_falsification_cause(
         self, hypothesis_node: HypothesisNode, actual_observation: Dict
     ) -> Tuple[Optional[str], str]:
+        from src.eval_utils_gpt_aeqa import call_openai_api, encode_tensor2base64
+
         fallback_cause = self.detect_hallucination_in_snapshot(actual_observation)
         fallback_explanation = (
             f"Potential falsification cause: {fallback_cause}"
@@ -292,23 +199,6 @@ Explain the most likely physical or perceptual cause of the mismatch."""
         except Exception as exc:
             print(f"[Semantic Critic] Error in falsification diagnosis: {exc}")
             return fallback_cause, fallback_explanation
-
-    def _get_cascade_deleted_node_ids(self, node_id: str) -> List[str]:
-        deleted_nodes = []
-        visited = set()
-        queue = [node_id]
-
-        while queue:
-            current_id = queue.pop(0)
-            for dep in self.hypothesis_graph.dependencies.get(current_id, []):
-                child_id = dep.child_id
-                if child_id in visited or child_id not in self.hypothesis_graph.nodes:
-                    continue
-                visited.add(child_id)
-                deleted_nodes.append(child_id)
-                queue.append(child_id)
-
-        return deleted_nodes
 
     def detect_hallucination_in_snapshot(self, snapshot_data: Dict) -> Optional[str]:
         detected_objects = {

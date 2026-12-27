@@ -1,6 +1,7 @@
-# about habitat scene
+import os
+
 INVALID_SCENE_ID = []
 
-# about chatgpt api
-END_POINT = "Your API Endpoint"  # e.g., "https://api.openai.com/v1"
-OPENAI_KEY = "Your API Key"  # e.g., "sk-..."
+# OpenAI or an OpenAI-compatible endpoint.
+END_POINT = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+OPENAI_KEY = os.getenv("OPENAI_API_KEY", "")

@@ -59,6 +59,9 @@ def prepare_goatbench_navigation_goals(
             goal_inst = [
                 x for x in dset_same_cat_goals[0] if x["object_id"] == goal_inst_id
             ]
+            if goal_type == "image":
+                target = goal_inst[0]
+                goal_inst = [dict(target, image_goal=target["image_goals"][goal[3]])]
             all_subtask_goals.append(goal_inst)
 
     return all_subtask_goal_types, all_subtask_goals
